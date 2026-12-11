@@ -126,7 +126,7 @@ def entity_font(entity):
 def audit(key):
     """Everything the screens need from the tables (products CSV and entities CSV), checked at once.
 
-    The scripts only read these tables (exports of the 'Promo channels' and 'Plan Promocion' sheets), never the
+    The scripts only read these tables (the products and entities CSV files), never the
     identity manual. Returns a list of messages, empty if nothing is missing. Each message says which table
     and column to fill, and that the value comes from the entity's identity manual."""
     problems = []
@@ -141,7 +141,7 @@ def audit(key):
     for c in REQUIRED:
         if not row.get(c):
             problems.append(f"product '{key}': empty '{c}' in the {where} (copy it from the entity's identity manual "
-                            "into the Promo channels / Plan Promocion table, then refresh the CSV)")
+                            "into your products / entities table, then refresh the CSV)")
     for c in ("Accent colour", "Background colour"):
         if row.get(c) and not HEX.match(row[c]):
             problems.append(f"product '{key}': '{c}' must be #RRGGBB in the {where}")
