@@ -14,6 +14,7 @@
 !/bin/
 !/fonts/
 !/examples/
+!/tests/
 __pycache__/
 *.pyc
 examples/videos/clips/

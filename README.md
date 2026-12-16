@@ -51,6 +51,7 @@ a spec that tours Odoo Contacts in English with Spanish subtitles. To record it,
 
 Every command prints its progress on stderr and, as the **last line on stdout, one JSON object**
 `{"ok", "command", "spec", "errors", "warnings", ...}`. Exit code 0 = ok, 1 = errors, 2 = usage problem.
+`all` and `review` also give `next` (see *Run everything*).
 
 | Command | What it does |
 |---|---|
@@ -61,7 +62,41 @@ Every command prints its progress on stderr and, as the **last line on stdout, o
 | `video.py subtitles <spec>` | `.srt` per subtitle language and `chapters.json`, from the notes' timings. |
 | `video.py cards <spec>` | Opening, closing and thumbnail, to review them. |
 | `video.py build <spec>` | Final video (opening + scenes + closing, 1920x1080, 30 fps, H.264), thumbnail and subtitles. |
+| `video.py review <spec>` | `final/<video>.review.jpg`, a contact sheet with one frame 1 s after each note appears, and `final/<video>.review.txt`, a timing report: length of each scene, whether each note stays on screen long enough to be read (characters / 15, at least 2.5 s), and the chapters against YouTube's rules. A person looks at both and approves: `review` approves nothing. |
+| `video.py all <spec>` | `check`, `demo` (only if needed), `record`, `subtitles`, `build` and `review` in a row, resuming where it stopped. See below. |
 | `video.py drive <spec>` | The hand-off to the upload: checks the row of the plan sheet, copies the final files to `drive_folder` (new version of existing files, same link; md5 checked), sets the row's type and writes `H1: <youtube_title>` + `youtube_description` + the call to action in its post column. `--dry-run` shows the plan and changes nothing, `--move-old [subfolder]` moves other files away (never deletes), `--replace-post` overwrites a post column with a text it did not write. |
+
+## Run everything: `all`
+
+`video.py all <spec>` runs the steps in order and keeps `final/<video>.state.json`: which steps and which scenes
+finished, each with a hash of its part of the spec. Run it again and it skips what is finished and unchanged and
+redoes only what is missing or changed:
+
+- `check` always runs; any error stops there.
+- `demo` rebuilds the database only if there are scenes to record and the demo never ran, its `demo` block or its
+  `rebuild` script changed, or Odoo is not answering. A resumed run does not rebuild: earlier scenes may have
+  changed the data the next ones need.
+- `record` goes scene by scene (as `record --only <scene>`) and saves the state after each one, so an interrupted
+  run continues with the first missing scene. A scene is recorded again when its steps, the recording language or
+  the badge numbers before it change, or its clip is missing; a change in a subtitle language or in the YouTube
+  texts records nothing.
+- `subtitles`, `build` and `review` run again when anything they use changed, a scene was recorded again, or their
+  files are missing.
+- `--from <step>` redoes that step and the later ones even if unchanged; `--force` redoes every step. No step
+  deletes the results of another one.
+
+Its JSON adds `next` and `resume`. `next` is the exact command to run next; `human review: open <files>` when only
+a person's approval is left; or `fix what 'errors' says, then run: <command>`. `resume` is the command that
+continues after an interruption (Ctrl+C or a stopped process also print it).
+
+### For agents: run `all` and follow `next`
+
+A small model can drive a video: run `video.py all <spec>`, read the last line, and do what `next` says. On
+`fix what 'errors' says…`, each error names the file and field to change (`scenes[2].steps[4]: …`); after the fix,
+run the command it gives. On `human review: …`, stop and hand the files to a person. Do not wait or retry in a loop.
+
+Writing the spec — the scenes, the exact on-screen texts, the notes and marks — still needs a capable model or a
+person: a small model runs and resumes `all`, it does not design the video.
 
 ## The spec
 
@@ -145,8 +180,9 @@ Both read a spec/content file that lives in your workspace, never in the module'
 
 ## Status
 
-Done: `new`, `check`, `demo`, `record`, `subtitles`, `cards`, `build`, `drive`.
-Planned: `review` (contact sheet of key frames and timing report) and `all` (every step in a row).
+Done: `new`, `check`, `demo`, `record`, `subtitles`, `cards`, `build`, `review`, `all`, `drive`.
+
+Tests (no browser, Odoo or Google account needed): `python3 -m unittest discover tests`.
 
 ## Why this exists
 

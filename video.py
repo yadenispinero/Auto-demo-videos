@@ -15,33 +15,41 @@ Commands:
   build   <spec.json>  <final>/<video>.mp4 (opening + scenes in order + closing, 1920x1080 30 fps H.264, silent AAC,
                        +faststart), <video>.thumb.jpg (1280x720, < 2 MB) and the subtitles above. Opening and closing are
                        generated from the product's identity or, with "clip", an mp4 made elsewhere (e.g. a video editor)
-  review  <spec.json>  (planned) contact sheet of key frames + timing report
+  review  <spec.json>  <final>/<video>.review.jpg (contact sheet: one frame 1 s after each note appears) and
+                       <video>.review.txt (length of each scene, notes on screen long enough to be read, chapters
+                       against YouTube's rules). A person looks at them and approves: review approves nothing
   drive   <spec.json>  copy the final files to the video's folder in Drive (spec "drive_folder", inside drive.videos_folder):
                        new version of the files already there (same link), --dry-run shows the plan,
                        --move-old [name] moves the other files of the folder to a subfolder; never deletes
                        and, with a plan sheet in config.json, sets the type of the spec's plan_row and writes
                        "youtube_description" in its post column (--replace-post if it already has another text)
-  all     <spec.json>  (planned) check, record, build and review in a row
+  all     <spec.json>  check, demo (only if needed), record, subtitles, build and review in a row; resumable:
+                       <final>/<video>.state.json keeps what is finished with the hash of its part of the spec, and
+                       a new run skips it while unchanged (record goes scene by scene). --from <step> redoes that
+                       step and the later ones, --force every step. Its JSON adds "next" and "resume"
 
 Output contract (for agents and scripts):
   - progress goes to stderr; the LAST line on stdout is one JSON object:
     {"ok": bool, "command": ..., "spec": ..., "errors": [...], "warnings": [...], ...command data}
-  - exit code 0 = ok, 1 = errors (see "errors"), 2 = usage problem or command not implemented yet.
+  - exit code 0 = ok, 1 = errors (see "errors"), 2 = usage problem.
+  - all and review add "next": the exact command to run next, "human review: open <files>" when only a person's
+    approval is left, or "fix what 'errors' says, then run: <command>"; all also adds "resume": the command that
+    continues after an interruption.
 """
 
 import argparse
+import hashlib
 import json
 import re
 import os
+import shlex
 import subprocess
 import sys
+import time
+import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCHEMA_PATH = os.path.join(HERE, "spec.schema.json")
-PLANNED = {
-    "review": "contact sheet of key frames and timing report",
-    "all": "runs check, record, build and review in a row once review exists (today: record, then build)",
-}
 
 
 def log(*parts):
@@ -433,6 +441,38 @@ def timeline(spec_path, spec, info):
     return scenes, round(start, 2), errors
 
 
+def chapter_marks(scenes, total, closing):
+    """YouTube chapters of the timeline: [{"scene", "title", "start", "seconds"}]. The first one includes the opening;
+    the last one, the closing."""
+    marks = [{"scene": sc["scene"], "title": sc["chapter"], "start": sc["start"]} for sc in scenes if sc["chapter"]]
+    if marks and marks[0]["start"] == scenes[0]["start"]:
+        marks[0]["start"] = 0.0
+    ends = [m["start"] for m in marks[1:]] + [total + closing]
+    for m, end in zip(marks, ends):
+        m["seconds"] = round(end - m["start"], 2)
+    return marks
+
+
+def chapter_problems(marks, lang):
+    """YouTube's chapter rules: the first one at 0:00, at least 3, each 10 s or more."""
+    problems = []
+    if marks and marks[0]["start"] > 0:
+        problems.append("chapters: the first scene has no chapter; YouTube needs the first one at 0:00 "
+                        "(add 'chapter' to scenes[0])")
+    if marks and len(marks) < 3:
+        problems.append(f"chapters: {len(marks)}; YouTube shows chapters only with 3 or more (add 'chapter' to more scenes)")
+    for m in marks:
+        if m["seconds"] < 10:
+            problems.append(f"chapter '{text_in(m['title'], lang)}' (scene {m['scene']}) lasts {m['seconds']:.1f} s; "
+                            "YouTube needs 10 s or more (longer 'after' in its scenes, or merge it with the next chapter)")
+    return problems
+
+
+def text_in(value, lang):
+    """A spec text in one language: a plain string, or {"es": ..., "en": ...}."""
+    return value.get(lang, "") if isinstance(value, dict) else (value or "")
+
+
 def build_subtitles(spec_path, spec, info):
     """Writes <final>/<video>.<lang>.srt per subtitle language and <final>/<video>.chapters.json."""
     scenes, total, errors = timeline(spec_path, spec, info)
@@ -471,21 +511,12 @@ def build_subtitles(spec_path, spec, info):
                 f.write(f"{i}\n{clock(b, True)} --> {clock(e, True)}\n" + "\n".join(wrap(t)) + "\n\n")
         files.append(path)
     closing = closing_seconds(spec, os.path.dirname(os.path.abspath(spec_path)))
-    marks = [(sc["start"], sc["chapter"]) for sc in scenes if sc["chapter"]]
-    if marks and scenes and marks[0][0] == scenes[0]["start"]:
-        marks[0] = (0.0, marks[0][1])  # the first chapter includes the opening
+    marks = chapter_marks(scenes, total, closing)
     chapters = {}
     if marks:
-        if marks[0][0] > 0:
-            warnings.append("chapters: the first scene has no chapter; YouTube needs the first one at 0:00")
-        if len(marks) < 3:
-            warnings.append(f"chapters: {len(marks)}; YouTube shows chapters only with 3 or more")
-        ends = [m[0] for m in marks[1:]] + [total + closing]
-        for (begin, title), end in zip(marks, ends):
-            if end - begin < 10:
-                warnings.append(f"chapter '{text_of(title, info['lang'])}' lasts {end - begin:.1f} s; YouTube needs 10 s or more")
+        warnings += chapter_problems(marks, info["lang"])
         for lang in [info["lang"]] + info["subtitles"]:
-            chapters[lang] = "\n".join(f"{clock(b)} {text_of(t, lang)}" for b, t in marks)
+            chapters[lang] = "\n".join(f"{clock(m['start'])} {text_of(m['title'], lang)}" for m in marks)
         path = os.path.join(final, f"{video}.chapters.json")
         with open(path, "w", encoding="utf-8") as f:
             json.dump(chapters, f, ensure_ascii=False, indent=1)
@@ -607,24 +638,393 @@ def build_video(spec_path, spec, info, scenes, made=None):
             "video_seconds": round(got or 0, 2), "video_mb": round(os.path.getsize(out) / 1e6, 1)}
 
 
+# ---------------------------------------------------------------- review
+
+FRAME_AFTER = 1.0  # the contact sheet shows each note this many seconds after it appears
+TILE_W, TILE_H, CAPTION_H, COLUMNS = 640, 360, 64, 3
+
+
+def needs_seconds(text):
+    """Seconds a note must stay to be read: the recorder's default for a note without "after"."""
+    sys.path.insert(0, HERE)
+    import record as recorder
+
+    return recorder.note_seconds(text)
+
+
+def review_files(spec_path, spec):
+    """(contact sheet, timing report, folder of the frames) of a video."""
+    base = os.path.dirname(os.path.abspath(spec_path))
+    video = os.path.splitext(os.path.basename(spec_path))[0]
+    final = os.path.join(base, spec.get("final", "final"))
+    return (os.path.join(final, f"{video}.review.jpg"), os.path.join(final, f"{video}.review.txt"),
+            os.path.join(final, f"{video}.review"))
+
+
+def review_video(spec_path, spec, info):
+    """Contact sheet (one frame per note, FRAME_AFTER s after it appears) and timing report: length of each scene,
+    whether each note stays long enough to be read, and the chapters against YouTube's rules. Approves nothing."""
+    scenes, total, errors = timeline(spec_path, spec, info)
+    if errors:
+        return {"errors": errors, "warnings": []}
+    rec = ffmpeg()
+    if not rec.FFMPEG:
+        return {"errors": ["ffmpeg not found (see README.md > Requirements)"], "warnings": []}
+    sheet, report, frames_dir = review_files(spec_path, spec)
+    os.makedirs(frames_dir, exist_ok=True)
+    lang, problems, rows = info["lang"], [], []
+    index = {s["name"]: i for i, s in enumerate(spec["scenes"])}
+    for sc in scenes:
+        i = index[sc["scene"]]
+        steps = [j for j, st in enumerate(spec["scenes"][i].get("steps") or []) if isinstance(st, dict) and "note" in st]
+        sc["index"], sc["rows"] = i, []
+        for k, n in enumerate(sc["notes"]):
+            text = text_in(n["text"], lang)
+            shown, needs = round(n["end"] - n["start"], 2), round(needs_seconds(text), 1)
+            place = f"scenes[{i}].steps[{steps[k]}]"
+            at = max(0.0, min(n["start"] + FRAME_AFTER, n["end"] - 0.1, sc["seconds"] - 0.1))
+            frame = os.path.join(frames_dir, f"{sc['scene']}-{k + 1:02d}.jpg")
+            run = subprocess.run([rec.FFMPEG, "-y", "-loglevel", "error", "-ss", f"{at:.2f}", "-i", sc["file"],
+                                  "-frames:v", "1", "-vf", f"scale={TILE_W}:{TILE_H}", "-q:v", "3", frame],
+                                 capture_output=True, text=True)
+            if run.returncode or not os.path.isfile(frame):
+                errors.append(f"{sc['file']}: ffmpeg could not take the frame at {at:.2f} s: {run.stderr.strip()[-300:]}")
+                frame = None
+            if shown < needs:
+                problems.append(f"{place}.note: on screen {shown:.1f} s, needs {needs:.1f} s to be read "
+                                f"({len(text)} characters): raise its 'after' by {needs - shown:.1f} s (or the 'after' of "
+                                "the steps before the next note or 'clear'), then record that scene again")
+            sc["rows"].append({"step": place, "text": text, "at": round(sc["start"] + n["start"], 2), "shown": shown,
+                               "needs": needs, "readable": shown >= needs, "frame": frame})
+        rows += sc["rows"]
+    closing = closing_seconds(spec, os.path.dirname(os.path.abspath(spec_path)))
+    marks = chapter_marks(scenes, total, closing)
+    problems += chapter_problems(marks, lang) if marks else ["no chapters in the spec: the description goes without chapters"]
+    if errors:
+        return {"errors": errors, "warnings": []}
+    warnings = []
+    if rows:
+        contact_sheet(sheet, os.path.splitext(os.path.basename(spec_path))[0], scenes)
+    else:
+        warnings.append("no notes in the recorded scenes: no contact sheet, only the timing report")
+        sheet = None
+    intro = intro_seconds(spec, os.path.dirname(os.path.abspath(spec_path)))
+    lines = [f"Review of {os.path.basename(spec_path)}: {clock(total + closing)} in total "
+             f"(opening {intro:.1f} s, scenes {total - intro:.1f} s, closing {closing:.1f} s)",
+             f"Contact sheet: {sheet or 'none (no notes)'}", "", "Scenes and notes (time in the final video)"]
+    for sc in scenes:
+        lines.append(f"  {sc['scene']}  starts {clock(sc['start'])}, lasts {sc['seconds']:.1f} s"
+                     + ("" if sc["rows"] else "  (no notes)"))
+        for r in sc["rows"]:
+            lines.append(f"    [{'ok' if r['readable'] else 'SHORT'}] {clock(r['at'])}  {r['shown']:.1f} s on screen "
+                         f"(needs {r['needs']:.1f} s)  {r['text']}")
+    lines += ["", "Chapters (YouTube: the first at 0:00, at least 3, each 10 s or more)"]
+    lines += [f"  [{'ok' if m['seconds'] >= 10 else 'SHORT'}] {clock(m['start'])} {text_in(m['title'], lang)} "
+              f"({m['seconds']:.1f} s)" for m in marks] or ["  none"]
+    lines += ["", "Problems"] + [f"  - {p}" for p in problems] + (["  none"] if not problems else [])
+    lines += ["", "Still for the person who approves: each note is read whole, does not hide what it explains, the cursor "
+              "gets where it should and no mark is left floating. This report approves nothing."]
+    with open(report, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    return {"errors": [], "warnings": warnings + problems, "sheet": sheet, "report": report, "frames": frames_dir,
+            "seconds": round(total + closing, 2),
+            "scenes": [{"scene": sc["scene"], "start": round(sc["start"], 2), "seconds": sc["seconds"],
+                        "notes": [{k: r[k] for k in ("step", "at", "shown", "needs", "readable")} for r in sc["rows"]]}
+                       for sc in scenes],
+            "chapters": [{"start": m["start"], "title": text_in(m["title"], lang), "seconds": m["seconds"]} for m in marks],
+            "problems": problems}
+
+
+def contact_sheet(path, title, scenes):
+    """One tile per note (its frame and, under it, scene, time, seconds on screen and text), COLUMNS per row."""
+    from PIL import Image, ImageDraw, ImageFont
+    from config import SETTINGS, local_path
+
+    try:
+        font = ImageFont.truetype(local_path(SETTINGS["identity"].get("font")), 18)
+        bold = ImageFont.truetype(local_path(SETTINGS["identity"].get("font")), 26)
+    except OSError:
+        font = bold = ImageFont.load_default()
+    tiles = [(sc, r) for sc in scenes for r in sc["rows"]]
+    rows = -(-len(tiles) // COLUMNS)
+    top, gap = 56, 12
+    sheet = Image.new("RGB", (COLUMNS * (TILE_W + gap) + gap, top + rows * (TILE_H + CAPTION_H + gap) + gap), "white")
+    draw = ImageDraw.Draw(sheet)
+    draw.text((gap, 14), f"{title}: one frame {FRAME_AFTER:.0f} s after each note appears", fill="black", font=bold)
+    for k, (sc, r) in enumerate(tiles):
+        x = gap + k % COLUMNS * (TILE_W + gap)
+        y = top + k // COLUMNS * (TILE_H + CAPTION_H + gap)
+        if r["frame"]:
+            with Image.open(r["frame"]) as im:
+                sheet.paste(im.convert("RGB").resize((TILE_W, TILE_H)), (x, y))
+        color = "black" if r["readable"] else "#c00000"
+        flag = "" if r["readable"] else f"  SHORT (needs {r['needs']:.1f} s)"
+        draw.text((x, y + TILE_H + 4), f"{sc['scene']}  {clock(r['at'])}  {r['shown']:.1f} s{flag}", fill=color, font=font)
+        text = r["text"] if len(r["text"]) <= 62 else r["text"][:60] + "…"
+        draw.text((x, y + TILE_H + 30), text, fill="#333333", font=font)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    sheet.save(path, quality=85)
+
+
+# ---------------------------------------------------------------- all (resumable)
+
+STEPS = ("check", "demo", "record", "subtitles", "build", "review")
+RUN_ENV = ("VIDEO_CONFIG", "VIDEO_CACHE", "VIDEO_WORKSPACE", "FFMPEG", "CHROME")  # passed on in "next" and "resume"
+NOT_IN_VIDEO = ("$schema", "youtube_title", "youtube_description", "drive_folder", "plan_row")
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
+
+
+def file_digest(path):
+    """Hash of a file's bytes, None if it does not exist."""
+    if not path or not os.path.isfile(path):
+        return None
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()[:16]
+
+
+def in_language(value, lang):
+    """The spec as the recording sees it: texts given per language keep only the recording language, so a change in
+    a subtitle language does not ask for a new recording."""
+    if isinstance(value, dict):
+        if lang in value and all(isinstance(k, str) and len(k) == 2 for k in value):
+            return in_language(value[lang], lang)
+        return {k: in_language(v, lang) for k, v in value.items()}
+    if isinstance(value, list):
+        return [in_language(v, lang) for v in value]
+    return value
+
+
+def step_hashes(spec_path, spec, info, state):
+    """The hash of each step's part of the spec (and of the results it builds on): a finished step whose hash did not
+    change is skipped. Recorded scenes come in with their take, so a scene recorded again redoes the rest."""
+    base = os.path.dirname(os.path.abspath(spec_path))
+    lang, badges, scenes = info["lang"], 0, {}
+    for scene in spec["scenes"]:
+        part = {k: v for k, v in scene.items() if k != "chapter"}
+        # Step badges are numbered through the whole video: a badge added earlier renumbers this scene.
+        scenes[scene["name"]] = digest({"scene": in_language(part, lang), "lang": lang, "badges_before": badges,
+                                        "product": spec.get("product")})
+        badges += sum(1 for st in scene.get("steps") or [] if isinstance(st, dict) and "badge" in st)
+    demo = spec.get("demo") or {}
+    clips = digest([state["scenes"].get(n) for n in scenes])
+    timing = {k: spec.get(k) for k in ("lang", "subtitles", "scenes", "intro", "closing", "final", "out")}
+    from config import SETTINGS, local_path
+
+    identity = [file_digest(local_path(SETTINGS["identity"].get(k))) for k in ("products_csv", "entities_csv", "font")]
+    extra = [file_digest(os.path.join(base, p)) if p else None for p in (
+        (spec.get("intro") or {}).get("clip"), (spec.get("closing") or {}).get("clip"),
+        (spec.get("closing") or {}).get("image"), spec.get("thumbnail") if isinstance(spec.get("thumbnail"), str) else None)]
+    build = digest({"spec": {k: v for k, v in spec.items() if k not in NOT_IN_VIDEO}, "clips": clips,
+                    "identity": identity, "files": extra})
+    return {"check": digest(spec),
+            "demo": digest({"demo": demo, "lang": lang,
+                            "script": file_digest(os.path.join(base, demo["rebuild"])) if demo.get("rebuild") else None}),
+            "scenes": scenes,
+            "record": digest(scenes),
+            "subtitles": digest({"spec": timing, "clips": clips}),
+            "build": build,
+            "review": digest({"spec": timing, "clips": clips, "build": state["steps"].get("build")})}
+
+
+def state_file(spec_path, spec):
+    base = os.path.dirname(os.path.abspath(spec_path))
+    video = os.path.splitext(os.path.basename(spec_path))[0]
+    return os.path.join(base, spec.get("final", "final"), f"{video}.state.json")
+
+
+def load_state(path):
+    """The state of a video, or a new one. Returns (state, warning)."""
+    empty = {"steps": {}, "scenes": {}}
+    if not os.path.isfile(path):
+        return empty, None
+    try:
+        with open(path) as f:
+            state = json.load(f)
+        if isinstance(state.get("steps"), dict) and isinstance(state.get("scenes"), dict):
+            return state, None
+    except (json.JSONDecodeError, AttributeError):
+        pass
+    return empty, f"{path}: not a state file this tool wrote; starting again from the first step (it will be rewritten)"
+
+
+def save_state(path, state):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=1)
+        f.write("\n")
+    os.replace(tmp, path)  # never half written, even if interrupted
+
+
+def done(entry, hash_, outputs=()):
+    """A finished step (or scene) whose hash did not change and whose files are still there."""
+    return bool(entry) and entry.get("hash") == hash_ and all(os.path.isfile(p) for p in outputs)
+
+
+def mark(state, key, name, hash_, **extra):
+    """A step or scene finished. "take" counts every result in the state: the later steps' hashes include it, so
+    a result made again (even unchanged) makes them run again."""
+    state["takes"] = state.get("takes", 0) + 1
+    state[key][name] = {"hash": hash_, "done": time.strftime("%Y-%m-%dT%H:%M:%S"), "take": state["takes"], **extra}
+
+
+def command_line(*words):
+    """A command to copy and run as is: the environment variables the tool reads, then python3 video.py ..."""
+    env = [f"{k}={shlex.quote(os.environ[k])}" for k in RUN_ENV if os.environ.get(k)]
+    return " ".join(env + ["python3", shlex.quote(os.path.join(HERE, "video.py"))] + [shlex.quote(w) for w in words])
+
+
+def odoo_answers(base):
+    try:
+        urllib.request.urlopen(base.rstrip("/") + "/web/login", timeout=5)
+        return True
+    except Exception:
+        return False
+
+
+def run_all(args):
+    """check -> demo (only if needed) -> record (scene by scene) -> subtitles -> build -> review, skipping what is
+    finished and unchanged (state file <final>/<video>.state.json). The result says the next thing to do."""
+    spec_path = os.path.abspath(args.spec)
+    resume = command_line("all", spec_path)
+    result = {"command": "all", "spec": args.spec, "errors": [], "warnings": [], "steps": {}, "resume": resume}
+    first = STEPS.index(args.from_step) if args.from_step else (1 if args.force else len(STEPS))
+    current = "check"
+
+    def fail(step, errors, scene=None):
+        result.update(failed_step=step, next=f"fix what 'errors' says, then run: {resume}")
+        result["errors"] += [f"{step}{' ' + scene if scene else ''}: {e}" for e in errors]
+        return result
+
+    def add_warnings(warnings):
+        result["warnings"] += [w for w in warnings if w not in result["warnings"]]
+
+    try:
+        spec, errors, warnings, info = check_spec(spec_path)
+        add_warnings(warnings)
+        if errors:
+            return fail("check", errors)
+        path = state_file(spec_path, spec)
+        state, warning = load_state(path)
+        add_warnings([warning] if warning else [])
+        result["state"] = path
+        # --from / --force: forget those steps first, so an interruption still resumes with a plain 'all'.
+        for step in STEPS[first:]:
+            state["steps"].pop(step, None)
+            if step == "record":
+                state["scenes"] = {}
+        hashes = step_hashes(spec_path, spec, info, state)
+        mark(state, "steps", "check", hashes["check"])
+        save_state(path, state)
+        result["steps"]["check"] = "done"
+
+        current = "demo"
+        out = info["out"]
+        clip_files = lambda name: (os.path.join(out, name + ".mp4"), os.path.join(out, name + ".notes.json"))
+        todo = [s["name"] for s in spec["scenes"]
+                if not done(state["scenes"].get(s["name"]), hashes["scenes"][s["name"]], clip_files(s["name"]))]
+        demo = spec.get("demo") or {}
+        if not todo:
+            result["steps"]["demo"] = "skipped: nothing to record"
+        elif not demo.get("base") or not demo.get("db"):
+            return fail("demo", [f"the spec has no demo Odoo: add \"demo\": {{\"base\": ..., \"db\": ...}} to {spec_path}"])
+        elif not done(state["steps"].get("demo"), hashes["demo"]) or not odoo_answers(demo["base"]):
+            if not demo.get("rebuild"):
+                if not odoo_answers(demo["base"]):
+                    return fail("demo", [f"Odoo is not answering at {demo['base']} and the spec has no demo.rebuild: "
+                                         f"start the demo database '{demo['db']}' there, or add demo.rebuild to {spec_path}"])
+                result["steps"]["demo"] = "skipped: no demo.rebuild in the spec, Odoo answers"
+            else:
+                log(f"all · demo: rebuilding the demo database ({demo['rebuild']})…")
+                res = run_demo(argparse.Namespace(spec=spec_path, lang=None))
+                add_warnings(res["warnings"])
+                if res["errors"]:
+                    return fail("demo", res["errors"])
+                mark(state, "steps", "demo", hashes["demo"])
+                save_state(path, state)
+                result["steps"]["demo"] = "done"
+        else:
+            result["steps"]["demo"] = "skipped: the demo did not change and Odoo answers"
+
+        current = "record"
+        recorded = []
+        for k, name in enumerate(todo, 1):
+            current = f"record {name}"
+            log(f"all · record: scene {name} ({k} of {len(todo)})…")
+            res = run_record(argparse.Namespace(spec=spec_path, only=[name], frames=False, base=None, db=None,
+                                                port=args.port, lang=None, out=None))
+            add_warnings(res["warnings"])
+            if res["errors"]:
+                index = next(i for i, s in enumerate(spec["scenes"]) if s["name"] == name)
+                return fail("record", [e for e in res["errors"] if e != "the spec has errors: nothing was recorded"],
+                            scene=f"{name} (scenes[{index}] of {spec_path})")
+            clip = (res.get("clips") or [{}])[0]
+            mark(state, "scenes", name, hashes["scenes"][name], seconds=clip.get("seconds"))
+            save_state(path, state)
+            recorded.append(name)
+        hashes = step_hashes(spec_path, spec, info, state)  # later steps build on the new clips
+        if todo or not done(state["steps"].get("record"), hashes["record"]):
+            mark(state, "steps", "record", hashes["record"])
+            save_state(path, state)
+        result["steps"]["record"] = f"done: {', '.join(recorded)}" if recorded else "skipped: every scene recorded and unchanged"
+
+        final = os.path.dirname(path)
+        video = os.path.splitext(os.path.basename(spec_path))[0]
+        outputs = {"subtitles": [os.path.join(final, f"{video}.{l}.srt") for l in info["subtitles"]],
+                   "build": [os.path.join(final, f"{video}.mp4"), os.path.join(final, f"{video}.thumb.jpg")],
+                   "review": [review_files(spec_path, spec)[1]]}
+        runners = {"subtitles": run_subtitles, "build": run_build, "review": run_review}
+        for step in ("subtitles", "build", "review"):
+            current = step
+            hashes = step_hashes(spec_path, spec, info, state)
+            if done(state["steps"].get(step), hashes[step], outputs[step]):
+                result["steps"][step] = "skipped: unchanged"
+                continue
+            log(f"all · {step}…")
+            res = runners[step](argparse.Namespace(spec=spec_path))
+            add_warnings(res["warnings"])
+            if res["errors"]:
+                return fail(step, res["errors"])
+            files = {k: res[k] for k in ("video", "thumbnail", "sheet", "report") if res.get(k)}
+            mark(state, "steps", step, hashes[step], **files)
+            save_state(path, state)
+            result["steps"][step] = "done"
+    except KeyboardInterrupt:
+        result["errors"].append(f"interrupted during {current}: what was finished is kept in the state file")
+        result.update(failed_step=current.split()[0], next=resume)
+        return result
+    reviewed = state["steps"]["review"]
+    result.update(video=state["steps"]["build"].get("video"), sheet=reviewed.get("sheet"), report=reviewed.get("report"))
+    result["next"] = review_next(reviewed.get("sheet"), reviewed.get("report"))
+    return result
+
+
+def review_next(sheet, report):
+    """The 'next' of a finished review: a person looks and approves (no command approves a video)."""
+    return "human review: open " + (f"{sheet} and {report}" if sheet else report)
+
+
 # ---------------------------------------------------------------- commands
 
-def cmd_check(args):
+def run_check(args):
     spec, errors, warnings, info = check_spec(args.spec)
-    finish({"command": "check", "spec": args.spec, "errors": errors, "warnings": warnings, **info})
+    return {"command": "check", "spec": args.spec, "errors": errors, "warnings": warnings, **info}
 
 
-def cmd_record(args):
+def run_record(args):
     spec, errors, warnings, info = check_spec(args.spec, args.lang)
     result = {"command": "record", "spec": args.spec, "errors": errors, "warnings": warnings}
     if errors:
         result["errors"].insert(0, "the spec has errors: nothing was recorded")
-        finish(result)
+        return result
     demo = spec.get("demo") or {}
     base, db = args.base or demo.get("base"), args.db or demo.get("db")
     if not base or not db:
         result["errors"].append("no demo Odoo: add a 'demo' block {base, db} to the spec or pass --base and --db")
-        finish(result)
+        return result
     sys.path.insert(0, HERE)
     import record as recorder
 
@@ -634,24 +1034,20 @@ def cmd_record(args):
     except recorder.RecordError as e:
         hint = f" (rebuild the demo with {demo['rebuild']})" if demo.get("rebuild") and "not answering" in str(e) else ""
         result["errors"].append(str(e) + hint)
-        finish(result)
+        return result
     out = os.path.join(os.path.dirname(os.path.abspath(args.spec)), args.out) if args.out else info["out"]
     result.update(lang=args.lang or info["lang"], clips=clips, seconds=round(sum(c["seconds"] for c in clips), 2), out=out)
-    finish(result)
+    return result
 
 
-def cmd_demo(args):
-    import subprocess
-    import time
-    import urllib.request
-
+def run_demo(args):
     spec, errors, warnings, info = check_spec(args.spec, args.lang)
     result = {"command": "demo", "spec": args.spec, "errors": errors, "warnings": warnings}
     demo = (spec or {}).get("demo") or {}
     if not errors and not demo.get("rebuild"):
         errors.append("demo.rebuild: missing; add the script that rebuilds the database (e.g. grabar_v3.sh)")
     if errors:
-        finish(result)
+        return result
     lang = args.lang or info["lang"]
     script = os.path.join(os.path.dirname(os.path.abspath(args.spec)), demo["rebuild"])
     log(f"rebuilding the demo in '{lang}' with {demo['rebuild']} (a few minutes)…")
@@ -660,14 +1056,14 @@ def cmd_demo(args):
                          stdout=sys.stderr, stderr=sys.stderr)
     if run.returncode:
         result["errors"].append(f"{demo['rebuild']} failed (exit {run.returncode}); see its output above")
-        finish(result)
+        return result
     try:
         urllib.request.urlopen(demo["base"] + "/web/login", timeout=10)
     except Exception as e:
         result["errors"].append(f"Odoo is not answering at {demo['base']} after the rebuild: {e}")
-        finish(result)
+        return result
     result.update(lang=lang, base=demo["base"], db=demo["db"], seconds=round(time.time() - started))
-    finish(result)
+    return result
 
 
 def cmd_new(args):
@@ -700,27 +1096,27 @@ def cmd_new(args):
     finish({"command": "new", "spec": args.spec, "warnings": ["fill the TODO values, then run: video.py check " + args.spec]})
 
 
-def cmd_subtitles(args):
+def run_subtitles(args):
     spec, errors, warnings, info = check_spec(args.spec)
     result = {"command": "subtitles", "spec": args.spec, "errors": errors, "warnings": warnings}
     if errors:
-        finish(result)
+        return result
     built = build_subtitles(args.spec, spec, info)
     result["errors"] += built.pop("errors")
     result["warnings"] += built.pop("warnings")
     result.update(built)
-    finish(result)
+    return result
 
 
-def cmd_build(args):
+def run_build(args):
     spec, errors, warnings, info = check_spec(args.spec)
     result = {"command": "build", "spec": args.spec, "errors": errors, "warnings": warnings}
     if errors:
-        finish(result)
+        return result
     scenes, total, errs = timeline(args.spec, spec, info)
     if errs:
         result["errors"] += errs
-        finish(result)
+        return result
     made = {}
     if generated_screens(spec):
         sys.path.insert(0, HERE)
@@ -730,7 +1126,7 @@ def cmd_build(args):
             made = screens(args.spec, spec, info)
         except cards.CardError as e:
             result["errors"].append(f"screens: {e}")
-            finish(result)
+            return result
         result.update(product=made["product"], entity=made["entity"], opening=made["opening"], closing=made["closing"])
     log(f"joining opening + {len(scenes)} scenes + closing ({total:.1f} s before the closing)…")
     built = build_video(args.spec, spec, info, scenes, made)
@@ -738,20 +1134,20 @@ def cmd_build(args):
     result["warnings"] += built.pop("warnings")
     result.update(built)
     if result["errors"]:
-        finish(result)
+        return result
     subs = build_subtitles(args.spec, spec, info)
     result["errors"] += subs.pop("errors")
     result["warnings"] += subs.pop("warnings")
     result.update(subtitles=[f for f in subs.get("files", []) if f.endswith(".srt")],
                   chapters=subs.get("chapters"), scenes=subs.get("scenes"))
-    finish(result)
+    return result
 
 
-def cmd_cards(args):
+def run_cards(args):
     spec, errors, warnings, info = check_spec(args.spec)
     result = {"command": "cards", "spec": args.spec, "errors": errors, "warnings": warnings}
     if errors:
-        finish(result)
+        return result
     sys.path.insert(0, HERE)
     import cards
 
@@ -759,9 +1155,9 @@ def cmd_cards(args):
         made = screens(args.spec, spec, info)
     except cards.CardError as e:
         result["errors"].append(str(e))
-        finish(result)
+        return result
     result.update(made)
-    finish(result)
+    return result
 
 
 def final_files(spec_path, spec, info):
@@ -923,9 +1319,40 @@ def cmd_drive(args):
     finish(result)
 
 
-def cmd_planned(args):
-    finish({"command": args.command, "spec": args.spec,
-            "errors": [f"'{args.command}' is not implemented yet ({PLANNED[args.command]}); see README.md > Status"]}, 2)
+def run_review(args):
+    spec, errors, warnings, info = check_spec(args.spec)
+    result = {"command": "review", "spec": args.spec, "errors": errors, "warnings": warnings}
+    if errors:
+        result["next"] = f"fix what 'errors' says, then run: {command_line('review', os.path.abspath(args.spec))}"
+        return result
+    made = review_video(args.spec, spec, info)
+    result["errors"] += made.pop("errors")
+    result["warnings"] += made.pop("warnings")
+    result.update(made)
+    if result["errors"]:
+        result["next"] = f"fix what 'errors' says, then run: {command_line('all', os.path.abspath(args.spec))}"
+    else:
+        result["next"] = review_next(result.get("sheet"), result["report"])
+    return result
+
+
+def command(run):
+    """A command of the CLI: runs it and prints its result as the last line."""
+    return lambda args: finish(run(args))
+
+
+cmd_check, cmd_record, cmd_demo, cmd_subtitles, cmd_build, cmd_cards, cmd_review = map(
+    command, (run_check, run_record, run_demo, run_subtitles, run_build, run_cards, run_review))
+
+
+def cmd_all(args):
+    import signal
+
+    def stop(signum, frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, stop)  # a stopped run (kill, timeout) still saves its state and says how to resume
+    finish(run_all(args))
 
 
 def main():
@@ -979,10 +1406,15 @@ def main():
                    help="write youtube_description in the post column even if the row already has another text there")
     p.add_argument("--dry-run", action="store_true", help="show what would be uploaded or moved, change nothing")
     p.set_defaults(func=cmd_drive)
-    for name in PLANNED:
-        p = sub.add_parser(name, help="(planned) " + PLANNED[name])
-        p.add_argument("spec")
-        p.set_defaults(func=cmd_planned)
+    p = sub.add_parser("review", help="contact sheet (a frame 1 s after each note appears) and timing report")
+    p.add_argument("spec")
+    p.set_defaults(func=cmd_review)
+    p = sub.add_parser("all", help="check, demo if needed, record, subtitles, build and review; resumes where it stopped")
+    p.add_argument("spec")
+    p.add_argument("--from", dest="from_step", choices=STEPS, help="redo this step and the later ones even if unchanged")
+    p.add_argument("--force", action="store_true", help="redo every step (the demo database and every scene too)")
+    p.add_argument("--port", type=int, default=9334, help="Chrome debugging port for record")
+    p.set_defaults(func=cmd_all)
     args = parser.parse_args()
     args.func(args)
 
